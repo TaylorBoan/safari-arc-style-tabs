@@ -107,6 +107,57 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
   assert.deepEqual(moveCalls, [[2, 3], [3, 3]], 'selected group executes in order and duplicate delivery never repeats it');
   await vm.runInContext('runCommand({ action: "moveTabs", instance: "other", moves: [{tabId: 9, index: 0}] })', context);
   assert.equal(moveCalls.length, 2, 'group move is scoped to its Safari instance');
+
+  const focusedWindows = [];
+  let openedWindows = 0;
+  browser.windows.update = async (id, options) => {
+    assert.equal(options.focused, true);
+    focusedWindows.push(id);
+    return { id, incognito: false };
+  };
+  browser.windows.create = async (options) => {
+    assert.equal(options.type, 'normal');
+    return { id: ++openedWindows + 10, incognito: false };
+  };
+  nativeReply = async ({ type }) => ({ appRunning: true, allow: type === 'profileWindowAuthorize' });
+  await vm.runInContext('runCommand({ action: "profileWindow", windowId: 10, requestId: "known-window" })', context);
+  assert.deepEqual(focusedWindows, [10]);
+  await vm.runInContext('runCommand({ action: "profileWindow", requestId: "new-window" })', context);
+  assert.equal(messages.find(m => m.type === 'profileWindowResult' && m.requestId === 'new-window').windowId, 11);
+  nativeReply = async () => ({ appRunning: true, allow: false });
+  await vm.runInContext('runCommand({ action: "profileWindow", requestId: "cancelled-window" })', context);
+  assert.equal(openedWindows, 1, 'cancelled Space switches cannot open a window');
+
+  let movedCreates = 0;
+  const closed = [];
+  browser.tabs.create = async (options) => {
+    assert.equal(options.active, false);
+    movedCreates++;
+    return { id: 80, windowId: options.windowId, incognito: false };
+  };
+  browser.tabs.remove = async (id) => { closed.push(id); };
+  const createMove = 'runCommand({ action: "profileMoveCreate", instance: "profile", windowId: 10, url: "https://example.com", requestId: "move", commandID: "profile-move-1" })';
+  await Promise.all([vm.runInContext(createMove, context), vm.runInContext(createMove, context)]);
+  assert.equal(movedCreates, 1, 'redelivery cannot reopen a cross-profile tab twice');
+  assert.equal(messages.find(m => m.type === 'profileTabCreated' && m.requestId === 'move').tabId, 80);
+
+  const finishMove = 'runCommand({ action: "profileMoveClose", instance: "profile", windowId: 10, url: "https://example.com", tabId: 2, requestId: "move" })';
+  await vm.runInContext(finishMove, context);
+  assert.deepEqual(closed, [], 'only native confirmation authorizes closing the original');
+  nativeReply = async ({ type }) => ({ appRunning: true, allow: type === 'profileMoveAuthorize' });
+  migrationNavigated = true;
+  await vm.runInContext(finishMove, context);
+  assert.deepEqual(closed, [], 'the extension retains an original tab that navigated');
+  migrationNavigated = false;
+  await vm.runInContext(finishMove, context);
+  assert.deepEqual(closed, [2]);
+  assert.ok(messages.some(m => m.type === 'profileMoveFinished' && m.closed === true));
+
+  privateDestination = true;
+  await vm.runInContext('runCommand({ action: "profileMoveCreate", windowId: 10, url: "https://example.com", requestId: "private" })', context);
+  await vm.runInContext('runCommand({ action: "create", windowId: 10, regularOnly: true, url: "https://example.com" })', context);
+  assert.equal(movedCreates, 1, 'private windows cannot receive profile-bound tabs');
+  privateDestination = false;
   console.log('Passed selected-tab group move sequencing and duplicate-delivery checks.');
   const removed = [];
   const cleanupURL = 'https://example.com/cleanup';

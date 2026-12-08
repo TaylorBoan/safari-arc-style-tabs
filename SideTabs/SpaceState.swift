@@ -1,5 +1,10 @@
 import Foundation
 
+struct SafariProfile: Codable, Hashable {
+    var id: String
+    var name: String
+}
+
 struct BrowserSpace: Codable, Identifiable, Hashable {
     var id = UUID()
     var name = "Personal"
@@ -8,6 +13,12 @@ struct BrowserSpace: Codable, Identifiable, Hashable {
     var arcProfileID: String? = nil
     /// nil retains the existing SF Symbol; optional for older saved spaces.
     var emoji: String? = nil
+    var safariProfile: SafariProfile? = nil
+
+    func accepts(profile: String?, privateWindow: Bool) -> Bool {
+        guard let safariProfile else { return true }
+        return !privateWindow && safariProfile.id == profile
+    }
 
     static func normalizedEmoji(_ input: String) -> String? {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -60,15 +71,49 @@ struct SpaceState: Codable, Equatable {
     }
 
     mutating func assign(_ key: TabKey, to id: UUID) {
-        guard spaces.contains(where: { $0.id == id }), let index = memberships.firstIndex(where: { $0.key == key }) else { return }
+        guard let space = spaces.first(where: { $0.id == id }),
+              let index = memberships.firstIndex(where: { $0.key == key }),
+              space.accepts(profile: memberships[index].profile, privateWindow: memberships[index].privateWindow) else { return }
         memberships[index].spaceID = id
+    }
+
+    private mutating func compatibleSpace(profile: String?, privateWindow: Bool, preferred: UUID) -> UUID {
+        if let space = spaces.first(where: { $0.id == preferred }),
+           space.accepts(profile: profile, privateWindow: privateWindow) { return preferred }
+        if let space = spaces.first(where: { $0.safariProfile != nil && $0.accepts(profile: profile, privateWindow: privateWindow) }) {
+            return space.id
+        }
+        if let space = spaces.first(where: { $0.safariProfile == nil }) { return space.id }
+        let space = BrowserSpace(name: "Other Tabs")
+        spaces.append(space)
+        return space.id
+    }
+
+    mutating func ensureCompatibleMemberships() {
+        let known = Dictionary(uniqueKeysWithValues: spaces.map { ($0.id, $0) })
+        for index in memberships.indices {
+            let member = memberships[index]
+            if known[member.spaceID]?.accepts(profile: member.profile, privateWindow: member.privateWindow) == true { continue }
+            memberships[index].spaceID = compatibleSpace(profile: member.profile, privateWindow: member.privateWindow, preferred: selectedID)
+        }
+    }
+
+    mutating func place(_ member: Membership) {
+        var member = member
+        member.spaceID = compatibleSpace(profile: member.profile, privateWindow: member.privateWindow, preferred: member.spaceID)
+        if let index = memberships.firstIndex(where: { $0.key == member.key }) {
+            memberships[index].spaceID = member.spaceID
+        } else {
+            memberships.append(member)
+        }
     }
 
     /// Existing tab IDs win. After Safari restarts, consume matching URLs one at a
     /// time, preserving duplicate tabs in distinct spaces rather than collapsing them.
     mutating func reconcile(_ snapshot: Snapshot, liveInstances: Set<String>, now: Date = Date(), recentlyUsed: Set<TabKey>? = nil) {
         let old = memberships
-        for (windowIndex, window) in snapshot.windows.enumerated() {
+        for (windowIndex, window) in snapshot.windows.enumerated() where !window.tabs.isEmpty {
+            let defaultOwner = compatibleSpace(profile: snapshot.profile, privateWindow: window.incognito, preferred: selectedID)
             for tab in window.tabs {
                 let key = TabKey(instance: snapshot.instance, tabId: tab.id)
                 if let index = memberships.firstIndex(where: { $0.key == key }) {
@@ -84,7 +129,7 @@ struct SpaceState: Codable, Equatable {
                     memberships[index].profile = snapshot.profile
                     continue
                 }
-                var owner = selectedID
+                var owner = defaultOwner
                 var lastUsedAt = now
                 if let url = tab.url, let restored = memberships.firstIndex(where: {
                     !liveInstances.contains($0.key.instance) && $0.url == url &&
@@ -104,7 +149,7 @@ struct SpaceState: Codable, Equatable {
         memberships.removeAll { $0.key.instance == snapshot.instance && !liveKeys.contains($0.key) }
         // Missing tabs in a live instance are closed, not candidates for URL restoration.
         // Dead instances are retained until their restored tabs arrive in later snapshots.
-        if old != memberships { normalize() }
+        if old != memberships { ensureCompatibleMemberships() }
     }
 
     mutating func remove(_ id: UUID) -> UUID? {

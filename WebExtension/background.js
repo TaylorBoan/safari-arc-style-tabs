@@ -66,7 +66,7 @@ async function buildSnapshot() {
 
     return {
         type: "snapshot",
-        capabilities: ["arcMigrationV1", "tabCleanupV1"],
+        capabilities: ["arcMigrationV1", "tabCleanupV1", "spaceProfilesV1"],
         instance,
         seq: ++seq,
         focusedWindowId,
@@ -220,7 +220,20 @@ async function runCommand(command) {
             await migrationCreate(command);
             break;
 
+        case "profileWindow":
+            await profileWindow(command);
+            break;
+
+        case "profileMoveCreate":
+            await profileMoveCreate(command);
+            break;
+
+        case "profileMoveClose":
+            await profileMoveClose(command);
+            break;
+
         case "create": {
+            if (command.regularOnly) await regularWindow(command.windowId);
             const properties = { active: command.active ?? true };
             if (command.windowId != null) properties.windowId = command.windowId;
             if (command.url) properties.url = command.url;
@@ -267,6 +280,72 @@ async function runCommand(command) {
         // Whatever the app assumed is now wrong; send it the truth.
         scheduleSnapshot(0);
     }
+}
+
+async function regularWindow(id) {
+    const window = await browser.windows.get(id);
+    if (window.incognito || (window.type && window.type !== "normal")) {
+        throw new Error("A regular Safari window is required");
+    }
+    return window;
+}
+
+async function profileWindow(command) {
+    const reply = { type: "profileWindowResult", instance, requestId: command.requestId };
+    try {
+        const permission = await postToApp({ type: "profileWindowAuthorize", instance, requestId: command.requestId });
+        if (!permission?.allow) return;
+        let window;
+        if (command.windowId != null) {
+            await regularWindow(command.windowId);
+            window = await browser.windows.update(command.windowId, { focused: true });
+        } else {
+            window = await browser.windows.create({ type: "normal", focused: true });
+        }
+        if (window && !window.incognito) reply.windowId = window.id;
+    } catch (error) {
+        console.warn("Side Tabs: could not access profile window", error);
+    }
+    await postToApp(reply);
+    scheduleSnapshot(0);
+}
+
+async function profileMoveCreate(command) {
+    const reply = { type: "profileTabCreated", instance, requestId: command.requestId };
+    try {
+        if (!/^https?:\/\//i.test(command.url)) throw new Error("A web address is required");
+        await regularWindow(command.windowId);
+        const tab = await browser.tabs.create({ windowId: command.windowId, url: command.url, active: false });
+        if (!tab.incognito && tab.windowId === command.windowId) {
+            reply.tabId = tab.id;
+            reply.windowId = tab.windowId;
+        }
+    } catch (error) {
+        console.warn("Side Tabs: could not open the tab in the destination profile", error);
+    }
+    await postToApp(reply);
+    scheduleSnapshot(0);
+}
+
+async function profileMoveClose(command) {
+    const reply = { type: "profileMoveFinished", instance, requestId: command.requestId, closed: false };
+    try {
+        const { tabId, windowId, url } = command;
+        const permission = await postToApp({ type: "profileMoveAuthorize", instance, requestId: command.requestId });
+        if (permission?.allow) {
+            await regularWindow(windowId);
+            const tab = await browser.tabs.get(tabId);
+            if (!tab.incognito && tab.windowId === windowId && tab.url === url &&
+                (!tab.pendingUrl || tab.pendingUrl === url)) {
+                await browser.tabs.remove(tabId);
+                reply.closed = true;
+            }
+        }
+    } catch (error) {
+        console.warn("Side Tabs: could not close the original tab", error);
+    }
+    await postToApp(reply);
+    scheduleSnapshot(0);
 }
 
 // A durable intent is stored BEFORE creation. An interrupted intent is uncertain,

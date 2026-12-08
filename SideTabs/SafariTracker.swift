@@ -367,6 +367,21 @@ final class SafariTracker {
         }
     }
 
+    /// Safari doesn't expose a native API for opening a named profile window.
+    /// Use its exact menu command when available. The store verifies the resulting profile ID.
+    func openProfileWindow(named name: String) -> Bool {
+        guard let appElement, let menuBar = element(appElement, kAXMenuBarAttribute) else { return false }
+        let titles = ["New \(name) Window", "New “\(name)” Window", "New \"\(name)\" Window"]
+        let items = elements(menuBar, kAXChildrenAttribute)
+            .flatMap { elements($0, kAXChildrenAttribute) }
+            .flatMap { elements($0, kAXChildrenAttribute) }
+            .filter { item in
+                string(item, kAXTitleAttribute).map(titles.contains) == true && bool(item, kAXEnabledAttribute) == true
+            }
+        guard items.count == 1, let item = items.first else { return false }
+        return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+    }
+
     private func pressOpenLocation() {
         if openLocationItem == nil {
             openLocationItem = findMenuItem(commandKey: "L")

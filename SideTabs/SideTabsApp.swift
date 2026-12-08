@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onToggleSidebar = { [weak self] in self?.toggleSidebar() }
         store.onSidebarFocusChanged = { [weak self] editing in self?.dock?.setEditing(editing) }
         store.onOpenAddressBar = { [weak self] in self?.dock?.openSafariAddressBar() }
+        store.onOpenSafariProfile = { [weak self] name in self?.tracker.openProfileWindow(named: name) ?? false }
 
         dock.start()
         store.requestSnapshot()

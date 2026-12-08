@@ -30,6 +30,7 @@ unsigned extensions** setting if needed. Safari resets that setting whenever it 
 - **Tabs**: click to switch, ✕ or middle-click to close, right-click for more.
 - **Spaces**: separate tab lists and pinned sites, each with its own name, icon, and color.
   Click + at the bottom to create a space; use its … menu to edit or reorder it.
+  In **Edit Space**, choose a Safari profile to use its windows, logins, and cookies for that space.
 - **Two-finger swipes**: with the pointer over the sidebar, swipe left for the next space
   or right for the previous one. You can also click the space icons at the bottom.
 - **Folders and nested folders**: use the folder + button beside Pinned, or right-click

@@ -29,21 +29,41 @@ struct SidebarView: View {
                             WebsiteAccessBanner()
                                 .padding(.bottom, 8)
                         }
-                        if settings.showBookmarks && !store.favorites.isEmpty {
+                        if !store.selectedSpaceNeedsProfileWindow && settings.showBookmarks && !store.favorites.isEmpty {
                             FavoritesSection()
                                 .padding(.bottom, 8)
                         }
                         SpaceHeader()
-                        if settings.showBookmarks {
-                            PinnedSection()
-                            Divider()
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 7)
+                        if let message = store.profileMoveMessage {
+                            HStack(alignment: .top) {
+                                Text(message).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                                SidebarIconButton(systemImage: "xmark", help: "Dismiss") { store.profileMoveMessage = nil }
+                            }
+                            .padding(8)
                         }
-                        TabsSection(selection: selection)
-                        if store.arcPendingTabs.contains(where: { $0.spaceID == store.selectedSpace.id }) {
-                            Button("Restore queued Arc tabs…") { store.onOpenArcImport?() }
-                                .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).padding(8)
+                        if store.selectedSpaceNeedsProfileWindow, let profile = store.selectedSpace.safariProfile {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if store.profileSwitchPending {
+                                    Text("Switching to \(profile.name)…")
+                                } else {
+                                    Button("Open \(profile.name) Window") { store.openSelectedSafariProfile() }
+                                    Text("You can also open this profile from Safari’s File menu. Enable Side Tabs in that profile’s Safari settings.")
+                                }
+                            }
+                            .font(.caption)
+                            .padding(8)
+                        } else {
+                            if settings.showBookmarks {
+                                PinnedSection()
+                                Divider()
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                            }
+                            TabsSection(selection: selection)
+                            if store.arcPendingTabs.contains(where: { $0.spaceID == store.selectedSpace.id }) {
+                                Button("Restore queued Arc tabs…") { store.onOpenArcImport?() }
+                                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).padding(8)
+                            }
                         }
                     }
                     .coordinateSpace(.named(SidebarDrag.coordinateSpace))
@@ -98,6 +118,13 @@ struct SidebarView: View {
             case .selection:
                 Text("Selected saved tabs will be removed and their open tabs closed. Other copies of the same page and folders are kept.")
             }
+        }
+        .alert("Move Tabs to Another Safari Profile?", isPresented: Binding(
+            get: { store.isConfirmingProfileMove }, set: { store.isConfirmingProfileMove = $0 })) {
+            Button("Cancel", role: .cancel) { store.cancelProfileMove() }
+            Button("Move Tabs") { store.confirmProfileMove() }
+        } message: {
+            Text("Safari reopens each page in the destination profile and then closes the original. Page history and unsaved form changes won’t carry over.")
         }
         .environment(drag)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

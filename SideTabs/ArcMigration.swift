@@ -177,7 +177,7 @@ struct ArcImportReader {
         let unreachable = Set(items.keys).subtracting(visited)
         if !unreachable.isEmpty { warnings.append("\(unreachable.count) unreferenced records are excluded from the active sidebar. Original records remain in the snapshot.") }
         if Set(spaces.map(\.profileID)).count > 1 {
-            warnings.append("Arc profiles have separate Favorites. Side Tabs will keep those sets separate. Spaces do not isolate Safari cookies or logins; choose the appropriate Safari window for each profile when restoring tabs.")
+            warnings.append("Arc profiles have separate Favorites. Side Tabs keeps those sets separate. To keep logins separate in Safari, restore tabs into the appropriate Safari profile or link the Space in Edit Space.")
         }
         warnings.append("This preview uses Arc's saved sidebar, not private windows, archived tabs, or unsaved browser state. Refresh after Arc finishes saving if you recently changed tabs.")
         return .init(sourceURL: sourceURL, data: data, hash: hash(data), savedAt: savedAt, spaces: spaces,

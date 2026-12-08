@@ -46,10 +46,16 @@ struct SpaceHeader: View {
 
     var body: some View {
         HStack {
-            Label { Text(store.selectedSpace.name) } icon: { SpaceIcon(space: store.selectedSpace, size: 13) }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(spaceColor(store.selectedSpace.theme))
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Label { Text(store.selectedSpace.name) } icon: { SpaceIcon(space: store.selectedSpace, size: 13) }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(spaceColor(store.selectedSpace.theme))
+                if let profile = store.selectedSpace.safariProfile {
+                    Text(profile.name).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityLabel("Safari Profile: \(profile.name)")
+                }
+            }
+            .lineLimit(1)
             Spacer(minLength: 0)
             Menu {
                 Button("Edit Space…") { editing = store.selectedSpace }
@@ -241,7 +247,22 @@ private struct SpaceEditor: View {
 
     private var canSave: Bool {
         !space.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        (space.emoji == nil || space.emoji.flatMap(BrowserSpace.normalizedEmoji) != nil)
+        (space.emoji == nil || space.emoji.flatMap(BrowserSpace.normalizedEmoji) != nil) &&
+        (space.safariProfile.map { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true)
+    }
+
+    private var profileChoices: [SafariProfile] {
+        let known = store.knownSafariProfiles
+        guard let id = store.currentSafariProfileID, !known.contains(where: { $0.id == id }) else { return known }
+        return known + [SafariProfile(id: id, name: "Current Safari Profile")]
+    }
+
+    private var profileSelection: Binding<String?> {
+        Binding(get: { space.safariProfile?.id }, set: { id in
+            guard id != space.safariProfile?.id else { return }
+            space.safariProfile = profileChoices.first { $0.id == id }
+            if space.safariProfile?.name == "Current Safari Profile" { space.safariProfile?.name = space.name }
+        })
     }
     private func save() {
         guard canSave else { return }
@@ -286,6 +307,25 @@ private struct SpaceEditor: View {
                 ForEach(BrowserSpace.themes, id: \.self) { theme in
                     Text(theme.capitalized).tag(theme)
                 }
+            }
+            Picker("Safari Profile", selection: profileSelection) {
+                Text("Any Profile").tag(nil as String?)
+                ForEach(profileChoices, id: \.id) { profile in
+                    Text(profile.name).tag(Optional(profile.id))
+                }
+            }
+            if space.safariProfile != nil {
+                TextField("Name in Safari", text: Binding(
+                    get: { space.safariProfile?.name ?? "" }, set: { space.safariProfile?.name = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(save)
+                if store.hasTabsOutsideProfile(for: space) {
+                    Text("Existing tabs in other profiles stay open and move to a compatible Space.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("To link another profile, open its Safari window with Side Tabs enabled.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)

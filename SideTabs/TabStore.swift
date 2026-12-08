@@ -32,6 +32,36 @@ final class TabStore {
     private(set) var arcMigration = ArcMigrationState()
     private(set) var arcRestoreRunning = false
     private(set) var arcRestoreMessage: String?
+    private(set) var profileSwitchPending = false
+    var profileMoveMessage: String?
+    var isConfirmingProfileMove = false {
+        didSet { if oldValue != isConfirmingProfileMove { updateSidebarFocus() } }
+    }
+    @ObservationIgnored private var pendingProfileMovePlan: (() -> Void)?
+    private struct ProfileSwitch {
+        let token = UUID().uuidString
+        let spaceID: UUID
+        let profile: SafariProfile
+        let instance: String?
+        var windowID: Int?
+    }
+    @ObservationIgnored private var profileSwitch: ProfileSwitch? {
+        didSet { profileSwitchPending = profileSwitch != nil }
+    }
+    @ObservationIgnored private var profileSwitchTimeout: DispatchWorkItem?
+    private struct ProfileMove {
+        let source: TabKey
+        let sourceSpaceID: UUID
+        let sourceWindowID: Int
+        let url: String
+        let destination: WindowSelection
+        let destinationSpaceID: UUID
+        let profileID: String
+        let bookmarkIDs: Set<UUID>
+        var replacement: TabKey?
+        var closeRequested = false
+    }
+    @ObservationIgnored private var profileMoves: [String: ProfileMove] = [:]
     @ObservationIgnored private var arcRestoreDestinations: [String: ArcImportDestination] = [:]
     @ObservationIgnored private var arcRestoreTimeout: DispatchWorkItem?
     var isEditingSpace = false { didSet { if oldValue != isEditingSpace { updateSidebarFocus() } } }
@@ -42,6 +72,7 @@ final class TabStore {
         let at: Date
         let privateWindow: Bool
         let profile: String?
+        let instance: String?
     }
     @ObservationIgnored private var pendingSpaceCreates: [String: PendingSpaceCreate] = [:]
     @ObservationIgnored var cleanupInterval: () -> TabCleanupInterval = { .off }
@@ -100,7 +131,7 @@ final class TabStore {
     }
     var pendingSidebarDeletion: SidebarDeletion?
     var isConfirmingSidebarDeletion = false { didSet { if oldValue != isConfirmingSidebarDeletion { updateSidebarFocus() } } }
-    var needsSidebarFocus: Bool { renaming != nil || isEditingSpace || isConfirmingSidebarDeletion }
+    var needsSidebarFocus: Bool { renaming != nil || isEditingSpace || isConfirmingSidebarDeletion || isConfirmingProfileMove }
 
     private func updateSidebarFocus() {
         if needsSidebarFocus {
@@ -217,7 +248,12 @@ final class TabStore {
             moveTabToSpace(tab, instance: key.instance, spaceID: spaceID)
         case .bookmark(let id):
             guard let bookmark = bookmark(id) else { return }
-            moveBookmarkToSpace(bookmark, spaceID: spaceID)
+            guard let selection = currentWindow, let tab = bookmarkTabs(in: selection)[id] else {
+                moveBookmarkToSpace(bookmark, spaceID: spaceID)
+                return
+            }
+            let key = TabKey(instance: selection.instance, tabId: tab.id)
+            moveSpaceItems([key], pins: [id], pinTabs: [id: key], to: spaceID)
         }
     }
 
@@ -227,8 +263,16 @@ final class TabStore {
         guard !items.isEmpty else { clearSidebarSelection(); return }
         let keys = selectedTabKeys(items)
         let pins = Set(items.compactMap { if case .bookmark(let id) = $0 { return id }; return nil })
+        let pinTabs = currentWindow.map { selection in
+            bookmarkTabs(in: selection).filter { pins.contains($0.key) }
+                .mapValues { TabKey(instance: selection.instance, tabId: $0.id) }
+        } ?? [:]
         clearSidebarSelection()
-        for key in keys { spaceState.assign(key, to: spaceID) }
+        moveSpaceItems(keys, pins: pins, pinTabs: pinTabs, to: spaceID)
+    }
+
+    private func movePins(_ pins: Set<UUID>, to spaceID: UUID) {
+        guard !pins.isEmpty else { return }
         for index in bookmarks.indices where pins.contains(bookmarks[index].id) {
             bookmarks[index].spaceID = spaceID; bookmarks[index].folderID = nil
         }
@@ -237,8 +281,6 @@ final class TabStore {
         }
         folderState.order.removeAll { if case .bookmark(let id) = $0 { return pins.contains(id) }; return false }
         folderState.order += bookmarks.filter { pins.contains($0.id) }.map { .bookmark($0.id) }
-        scheduleSave()
-        if let window = currentWindow { activateSelectedSpace(in: window) }
     }
 
     /// Hints from SafariTracker, used to pick the window the sidebar is docked to.
@@ -249,7 +291,7 @@ final class TabStore {
                 currentWindowCache = nil
                 requestSnapshotIfUnknown(title: dockedWindowTitle)
                 if let selection = currentWindow, let snapshot = snapshots[selection.instance] {
-                    followSafariSelection(snapshot, previous: snapshot)
+                    if !completeProfileSwitch() { followSafariSelection(snapshot, previous: snapshot) }
                     scheduleSave()
                 }
             }
@@ -262,6 +304,7 @@ final class TabStore {
     @ObservationIgnored var onToggleSidebar: (() -> Void)?
     @ObservationIgnored var onSidebarFocusChanged: ((Bool) -> Void)?
     @ObservationIgnored var onOpenAddressBar: (() -> Void)?
+    @ObservationIgnored var onOpenSafariProfile: ((String) -> Bool)?
 
     /// Names whose tab ids are gone (Safari restarted), keyed by URL so they can be
     /// given back to the restored tabs.
@@ -281,8 +324,12 @@ final class TabStore {
     private func cleanupCandidates(in snapshot: Snapshot, now: Date) -> [BrowserTab] {
         guard let seconds = cleanupInterval().seconds, snapshot.capabilities?.contains("tabCleanupV1") == true,
               renaming == nil, !isEditingSpace, !arcRestoreRunning,
-              selectedSidebarItems.isEmpty, !isConfirmingSidebarDeletion else { return [] }
+              selectedSidebarItems.isEmpty, !isConfirmingSidebarDeletion, !isConfirmingProfileMove else { return [] }
         var protected = Set<Int>()
+        for move in profileMoves.values {
+            if move.source.instance == snapshot.instance { protected.insert(move.source.tabId) }
+            if let replacement = move.replacement, replacement.instance == snapshot.instance { protected.insert(replacement.tabId) }
+        }
         for window in snapshot.windows {
             let selection = WindowSelection(instance: snapshot.instance, window: window)
             for space in spaces {
@@ -353,11 +400,29 @@ final class TabStore {
             handleArcRestoreReply(type: type, object: object)
             return [:]
 
+        case "profileWindowResult":
+            handleProfileWindowResult(object)
+            return [:]
+
+        case "profileWindowAuthorize":
+            guard let work = profileSwitch else { return ["allow": false] }
+            return ["allow": work.token == object["requestId"] as? String &&
+                    work.instance == object["instance"] as? String && work.profile.id == object["profile"] as? String]
+
+        case "profileTabCreated", "profileMoveFinished":
+            handleProfileMoveReply(type: type, object: object)
+            return [:]
+
+        case "profileMoveAuthorize":
+            return ["allow": authorizeProfileMove(object)]
+
         case "created":
             if let requestId = object["requestId"] as? String,
                let instance = object["instance"] as? String,
                let tabId = object["tabId"] as? Int,
-               let pending = pendingSpaceCreates.removeValue(forKey: requestId) {
+               let pending = pendingSpaceCreates[requestId],
+               pending.instance == nil || pending.instance == instance {
+                pendingSpaceCreates[requestId] = nil
                 let key = TabKey(instance: instance, tabId: tabId)
                 if pending.discardOnCreation {
                     pendingBookmarkOpens[requestId] = nil
@@ -367,12 +432,8 @@ final class TabStore {
                     return [:]
                 }
                 // The created reply can arrive before or after the first snapshot.
-                if spaceState.spaceID(for: key) == nil {
-                    spaceState.memberships.append(.init(key: key, spaceID: pending.spaceID,
-                        url: nil, windowIndex: 0, privateWindow: pending.privateWindow, profile: pending.profile))
-                } else {
-                    spaceState.assign(key, to: pending.spaceID)
-                }
+                spaceState.place(.init(key: key, spaceID: pending.spaceID,
+                    url: nil, windowIndex: 0, privateWindow: pending.privateWindow, profile: pending.profile))
                 if pending.spaceID != selectedSpace.id, let selection = currentWindow {
                     activateSelectedSpace(in: selection)
                 }
@@ -398,6 +459,9 @@ final class TabStore {
         pendingSpaceCreates = pendingSpaceCreates.filter { Date().timeIntervalSince($0.value.at) < 60 }
         let previous = snapshots[snapshot.instance]
         let isNewInstance = previous == nil
+        if isNewInstance, let profile = snapshot.profile {
+            snapshots = snapshots.filter { $0.value.profile != profile }
+        }
         snapshots[snapshot.instance] = snapshot
         let tabCounts = snapshot.windows.map { String($0.tabs.count) }.joined(separator: "+")
         log.info("snapshot \(snapshot.seq) from \(snapshot.instance.prefix(8), privacy: .public): \(snapshot.windows.count) windows, tabs \(tabCounts, privacy: .public), focused \(snapshot.focusedWindowId ?? -1)")
@@ -407,7 +471,10 @@ final class TabStore {
         let priorSpaces = spaceState
         let recentlyUsed = Set(previous?.windows.flatMap { $0.tabs.filter { $0.active || $0.audible || $0.loading || $0.pinned }.map { TabKey(instance: snapshot.instance, tabId: $0.id) } } ?? [])
         spaceState.reconcile(snapshot, liveInstances: Set(snapshots.keys), now: activityClock(), recentlyUsed: recentlyUsed)
-        followSafariSelection(snapshot, previous: previous)
+        for (token, move) in profileMoves where move.replacement?.instance == snapshot.instance && !move.closeRequested {
+            prepareProfileMoveClose(token, move: move)
+        }
+        if !completeProfileSwitch() { followSafariSelection(snapshot, previous: previous) }
         if priorSpaces != spaceState { scheduleSave() }
         reconcileNames(with: snapshot)
         pruneBookmarkLinks()
@@ -433,6 +500,9 @@ final class TabStore {
         retainedBackgroundTab = nil
         lastObservedWindow = nil
         pendingSpaceCreates.removeAll()
+        endProfileSwitch()
+        profileMoves.removeAll()
+        cancelProfileMove()
         pendingCleanup.removeAll()
         scheduleSave()
     }
@@ -491,8 +561,11 @@ final class TabStore {
 
     private func findCurrentWindow() -> WindowSelection? {
         let ordered = snapshots.values.sorted { $0.focusChangedAt > $1.focusChangedAt }
-        var best: WindowSelection?
-        for snapshot in ordered {
+        var best = ordered.lazy.compactMap { snapshot in
+            snapshot.windows.first { $0.id == snapshot.focusedWindowId }
+                .map { WindowSelection(instance: snapshot.instance, window: $0) }
+        }.first
+        for snapshot in ordered where best == nil {
             let focused = (snapshot.focusedWindowId ?? -1) >= 0 ? snapshot.focusedWindowId : snapshot.lastFocusedWindowId
             if let focused, let window = snapshot.windows.first(where: { $0.id == focused }) {
                 best = WindowSelection(instance: snapshot.instance, window: window)
@@ -631,7 +704,8 @@ final class TabStore {
     // MARK: - Address bar
 
     var activeTab: (tab: BrowserTab, instance: String)? {
-        guard let selection = currentWindow, let tab = selection.window.tabs.first(where: \.active) else { return nil }
+        guard let selection = currentWindow, allows(selectedSpace, in: selection),
+              let tab = selection.window.tabs.first(where: \.active) else { return nil }
         return (tab, selection.instance)
     }
 
@@ -642,6 +716,7 @@ final class TabStore {
 
     /// Opens Safari's own address bar, which has its full autocomplete.
     func openAddressBar() {
+        guard !selectedSpaceNeedsProfileWindow else { return }
         onOpenAddressBar?()
     }
 
@@ -708,6 +783,7 @@ final class TabStore {
     }
 
     func newTab(url: String? = nil) {
+        guard !selectedSpaceNeedsProfileWindow else { openSelectedSafariProfile(); return }
         guard let selection = currentWindow else {
             openInSafari(url ?? "")
             return
@@ -716,12 +792,15 @@ final class TabStore {
         if let url {
             command["url"] = url
         }
-        command["requestId"] = spaceCreateRequest(for: selectedSpace.id)
+        if selectedSpace.safariProfile != nil { command["regularOnly"] = true }
+        command["requestId"] = spaceCreateRequest(for: selectedSpace.id, in: selection)
         send(command, to: selection.instance)
     }
 
     func duplicate(_ tab: BrowserTab, instance: String) {
-        send(["action": "duplicate", "tabId": tab.id, "requestId": spaceCreateRequest(for: spaceState.spaceID(for: TabKey(instance: instance, tabId: tab.id)) ?? selectedSpace.id)], to: instance)
+        let key = TabKey(instance: instance, tabId: tab.id)
+        let selection = window(instance: instance, id: tab.windowId).map { WindowSelection(instance: instance, window: $0) }
+        send(["action": "duplicate", "tabId": tab.id, "requestId": spaceCreateRequest(for: spaceState.spaceID(for: key) ?? selectedSpace.id, in: selection)], to: instance)
     }
 
     func reload(_ tab: BrowserTab, instance: String) {
@@ -921,6 +1000,11 @@ final class TabStore {
     }
 
     func open(_ bookmark: Bookmark, inNewTab: Bool = false) {
+        let owner = bookmark.spaceID.flatMap { id in spaces.first { $0.id == id } } ?? selectedSpace
+        if owner.safariProfile != nil, currentWindow.map({ allows(owner, in: $0) }) != true {
+            if owner.id == selectedSpace.id { openSelectedSafariProfile() }
+            return
+        }
         guard let selection = currentWindow else {
             openInSafari(bookmark.url)
             return
@@ -938,7 +1022,7 @@ final class TabStore {
         if !inNewTab, pendingBookmarkOpens.values.contains(where: { $0.bookmark == bookmark.id }) {
             return
         }
-        let requestId = spaceCreateRequest(for: bookmark.spaceID ?? selectedSpace.id)
+        let requestId = spaceCreateRequest(for: owner.id, in: selection)
         pendingSpaceCreates[requestId]?.bookmarkID = bookmark.id
         pendingBookmarkOpens[requestId] = (bookmark.id, Date())
         send([
@@ -946,6 +1030,7 @@ final class TabStore {
             "windowId": selection.window.id,
             "url": bookmark.url,
             "requestId": requestId,
+            "regularOnly": owner.safariProfile != nil,
         ], to: selection.instance)
     }
 
@@ -1049,6 +1134,7 @@ final class TabStore {
         bookmarks = state.bookmarks
         spaceState = state.spaces ?? SpaceState()
         spaceState.normalize()
+        spaceState.ensureCompatibleMemberships()
         for index in bookmarks.indices {
             if let id = bookmarks[index].spaceID, !spaceState.spaces.contains(where: { $0.id == id }) {
                 bookmarks[index].spaceID = spaceState.spaces[0].id
@@ -1110,6 +1196,7 @@ extension TabStore {
     var pinnedBookmarks: [Bookmark] { bookmarks.filter { $0.spaceID == selectedSpace.id } }
 
     func tabs(in selection: WindowSelection) -> [BrowserTab] {
+        guard allows(selectedSpace, in: selection) else { return [] }
         let spaceID = selectedSpace.id
         var seen = Set<TabKey>(), keys = Set<TabKey>()
         for member in spaceState.memberships where seen.insert(member.key).inserted && member.spaceID == spaceID {
@@ -1121,11 +1208,16 @@ extension TabStore {
     private func windowKey(instance: String, windowID: Int) -> String { "\(instance):\(windowID)" }
 
     func selectSpace(_ id: UUID) {
-        guard id != selectedSpace.id, spaces.contains(where: { $0.id == id }),
+        guard spaces.contains(where: { $0.id == id }),
               renaming == nil, !isEditingSpace else { return }
+        if id == selectedSpace.id {
+            if selectedSpaceNeedsProfileWindow { openSelectedSafariProfile() }
+            return
+        }
+        endProfileSwitch()
         spaceState.selectedID = id
         scheduleSave()
-        if let selection = currentWindow { activateSelectedSpace(in: selection) }
+        activateSelectedSpace()
     }
 
     func switchSpace(direction: Int) {
@@ -1155,12 +1247,28 @@ extension TabStore {
             guard let emoji = BrowserSpace.normalizedEmoji(raw) else { return }
             edited.emoji = emoji
         }
+        let oldProfileID = spaceState.spaces[index].safariProfile?.id
+        if var profile = edited.safariProfile {
+            profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !profile.name.isEmpty,
+                  profile.id == oldProfileID || knownSafariProfiles.contains(where: { $0.id == profile.id }) ||
+                    currentSafariProfileID == profile.id else { return }
+            edited.safariProfile = profile
+        }
         spaceState.spaces[index] = edited
+        if edited.safariProfile?.id != oldProfileID {
+            spaceState.ensureCompatibleMemberships()
+            if edited.id == selectedSpace.id {
+                endProfileSwitch()
+                activateSelectedSpace()
+            }
+        }
         scheduleSave()
     }
 
     func deleteSpace(_ id: UUID, deleteContents: Bool = false) {
         guard spaces.count > 1, spaces.contains(where: { $0.id == id }) else { return }
+        if profileSwitch?.spaceID == id { endProfileSwitch() }
         if deleteContents {
             let keys = Set(spaceState.memberships.filter { $0.spaceID == id }.map(\.key))
             removeContents(bookmarkIDs: Set(bookmarks.filter { $0.spaceID == id }.map(\.id)),
@@ -1180,6 +1288,7 @@ extension TabStore {
             return
         }
         guard let destination = spaceState.remove(id) else { return }
+        spaceState.ensureCompatibleMemberships()
         for index in folderState.folders.indices where folderState.folders[index].spaceID == id {
             folderState.folders[index].spaceID = destination
         }
@@ -1193,7 +1302,7 @@ extension TabStore {
             arcMigration.tabs[index].spaceID = destination
         }
         scheduleSave()
-        if let selection = currentWindow { activateSelectedSpace(in: selection) }
+        activateSelectedSpace()
     }
 
     private func removeContents(bookmarkIDs: Set<UUID>, folderIDs: Set<UUID>) {
@@ -1225,11 +1334,7 @@ extension TabStore {
 
     func moveTabToSpace(_ tab: BrowserTab, instance: String, spaceID: UUID) {
         let key = TabKey(instance: instance, tabId: tab.id)
-        spaceState.assign(key, to: spaceID)
-        if tab.active, let selection = currentWindow {
-            activateSelectedSpace(in: selection)
-        }
-        scheduleSave()
+        moveSpaceItems([key], pins: [], pinTabs: [:], to: spaceID)
     }
 
     func moveBookmarkToSpace(_ bookmark: Bookmark, spaceID: UUID?) {
@@ -1244,17 +1349,17 @@ extension TabStore {
         scheduleSave()
     }
 
-    private func spaceCreateRequest(for id: UUID) -> String {
+    private func spaceCreateRequest(for id: UUID, in selection: WindowSelection?) -> String {
         pendingSpaceCreates = pendingSpaceCreates.filter { Date().timeIntervalSince($0.value.at) < 60 }
         let request = UUID().uuidString
-        let selection = currentWindow
         pendingSpaceCreates[request] = PendingSpaceCreate(spaceID: id, at: Date(),
             privateWindow: selection?.window.incognito ?? true,
-            profile: selection.flatMap { snapshots[$0.instance]?.profile })
+            profile: selection.flatMap { snapshots[$0.instance]?.profile }, instance: selection?.instance)
         return request
     }
 
     private func activateSelectedSpace(in selection: WindowSelection) {
+        guard allows(selectedSpace, in: selection) else { return }
         let candidates = tabs(in: selection)
         let remembered = rememberedTabs[windowKey(instance: selection.instance, windowID: selection.window.id)]?[selectedSpace.id]
         if let tab = candidates.first(where: { $0.id == remembered }) ?? candidates.first(where: \.active) ?? candidates.first {
@@ -1274,7 +1379,7 @@ extension TabStore {
     }
 
     private func followSafariSelection(_ snapshot: Snapshot, previous: Snapshot?) {
-        guard let selection = currentWindow, selection.instance == snapshot.instance,
+        guard profileSwitch == nil, !isEditingSpace, let selection = currentWindow, selection.instance == snapshot.instance,
               let active = selection.window.tabs.first(where: \.active) else { return }
         let key = TabKey(instance: snapshot.instance, tabId: active.id)
         if let pending = pendingActivation, Date().timeIntervalSince(pending.at) > 2 {
@@ -1307,6 +1412,262 @@ extension TabStore {
                 revealPinnedTab(active.id, in: selection)
             }
         }
+    }
+}
+
+extension TabStore {
+    var currentSafariProfileID: String? {
+        guard let currentWindow, !currentWindow.window.incognito else { return nil }
+        return snapshots[currentWindow.instance]?.profile
+    }
+
+    var knownSafariProfiles: [SafariProfile] {
+        var seen = Set<String>()
+        return spaces.compactMap(\.safariProfile).filter { seen.insert($0.id).inserted }
+    }
+
+    func hasTabsOutsideProfile(for space: BrowserSpace) -> Bool {
+        spaceState.memberships.contains { member in
+            member.spaceID == space.id && !space.accepts(profile: member.profile, privateWindow: member.privateWindow)
+        }
+    }
+
+    var selectedSpaceNeedsProfileWindow: Bool {
+        selectedSpace.safariProfile != nil && currentWindow.map { allows(selectedSpace, in: $0) } != true
+    }
+
+    private func allows(_ space: BrowserSpace, in selection: WindowSelection) -> Bool {
+        space.accepts(profile: snapshots[selection.instance]?.profile, privateWindow: selection.window.incognito)
+    }
+
+    private func profileWindow(for space: BrowserSpace) -> WindowSelection? {
+        if let currentWindow, allows(space, in: currentWindow) { return currentWindow }
+        guard let profile = space.safariProfile,
+              let snapshot = snapshots.values.first(where: { $0.profile == profile.id }) else { return nil }
+        let owned = Set(spaceState.memberships.lazy.filter { $0.key.instance == snapshot.instance && $0.spaceID == space.id }.map { $0.key.tabId })
+        let windows = snapshot.windows.filter { !$0.incognito }
+        let target = windows.first(where: { window in window.tabs.contains { owned.contains($0.id) } })
+            ?? windows.first(where: { $0.id == snapshot.lastFocusedWindowId })
+            ?? windows.first
+        return target.map { WindowSelection(instance: snapshot.instance, window: $0) }
+    }
+
+    private func activateSelectedSpace() {
+        if selectedSpaceNeedsProfileWindow {
+            openSelectedSafariProfile()
+        } else if let selection = currentWindow {
+            activateSelectedSpace(in: selection)
+        }
+    }
+
+    func openSelectedSafariProfile() {
+        guard selectedSpaceNeedsProfileWindow, profileSwitch == nil, let profile = selectedSpace.safariProfile else { return }
+        let space = selectedSpace
+        let target = profileWindow(for: space)
+        let instance = snapshots.values.first { $0.profile == profile.id && $0.capabilities?.contains("spaceProfilesV1") == true }?.instance
+        let work = ProfileSwitch(spaceID: space.id, profile: profile, instance: instance, windowID: target?.window.id)
+        profileSwitch = work
+        expectedSpaceActivation = nil
+        if let selection = currentWindow, let tab = selection.window.tabs.first(where: \.active) {
+            retainedBackgroundTab = RetainedBackgroundTab(spaceID: space.id,
+                windowKey: windowKey(instance: selection.instance, windowID: selection.window.id),
+                tab: TabKey(instance: selection.instance, tabId: tab.id))
+        }
+
+        let timeout = DispatchWorkItem { [weak self] in
+            if self?.profileSwitch?.token == work.token { self?.endProfileSwitch() }
+        }
+        profileSwitchTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+        if let instance {
+            var command: [String: Any] = ["action": "profileWindow", "requestId": work.token]
+            if let windowID = work.windowID { command["windowId"] = windowID }
+            send(command, to: instance)
+        } else if target != nil || onOpenSafariProfile?(profile.name) != true {
+            endProfileSwitch()
+        }
+    }
+
+    private func handleProfileWindowResult(_ object: [String: Any]) {
+        guard let work = profileSwitch, object["requestId"] as? String == work.token,
+              object["instance"] as? String == work.instance, object["profile"] as? String == work.profile.id else { return }
+        if let id = object["windowId"] as? Int {
+            profileSwitch?.windowID = id
+            _ = completeProfileSwitch()
+        } else if work.windowID != nil || onOpenSafariProfile?(work.profile.name) != true {
+            endProfileSwitch()
+        }
+    }
+
+    @discardableResult private func completeProfileSwitch() -> Bool {
+        guard let work = profileSwitch, selectedSpace.id == work.spaceID,
+              let selection = currentWindow, allows(selectedSpace, in: selection),
+              work.windowID.map({ selection.window.id == $0 }) != false else { return false }
+        endProfileSwitch()
+        activateSelectedSpace(in: selection)
+        return true
+    }
+
+    private func endProfileSwitch() {
+        profileSwitchTimeout?.cancel()
+        profileSwitchTimeout = nil
+        profileSwitch = nil
+    }
+
+    private func moveSpaceItems(_ keys: Set<TabKey>, pins: Set<UUID>, pinTabs: [UUID: TabKey], to id: UUID) {
+        guard let destination = spaces.first(where: { $0.id == id }) else { return }
+        let members = spaceState.memberships.filter { keys.contains($0.key) }
+        let crossing = members.filter { !destination.accepts(profile: $0.profile, privateWindow: $0.privateWindow) }
+        guard !crossing.isEmpty else {
+            applyLocalSpaceMove(keys, pins: pins, to: id)
+            return
+        }
+        guard let target = profileWindow(for: destination),
+              snapshots[target.instance]?.capabilities?.contains("spaceProfilesV1") == true else {
+            profileMoveMessage = "Open a regular Safari window for \(destination.safariProfile?.name ?? destination.name) with Side Tabs enabled, then try moving again."
+            return
+        }
+
+        let movingKeys = Set(crossing.map(\.key))
+        let crossingPins = pinTabs.filter { movingKeys.contains($0.value) }
+        let moves = crossing.compactMap { member -> ProfileMove? in
+            guard !member.privateWindow, let tab = tab(for: member.key), let url = tab.url,
+                  let parsed = URLComponents(string: url), let scheme = parsed.scheme?.lowercased(),
+                  ["http", "https"].contains(scheme), parsed.host != nil,
+                  snapshots[member.key.instance]?.capabilities?.contains("spaceProfilesV1") == true,
+                  let profile = destination.safariProfile else { return nil }
+            return ProfileMove(source: member.key, sourceSpaceID: member.spaceID, sourceWindowID: tab.windowId,
+                url: url, destination: target, destinationSpaceID: id, profileID: profile.id,
+                bookmarkIDs: Set(crossingPins.filter { $0.value == member.key }.keys))
+        }
+        guard moves.count == crossing.count else {
+            profileMoveMessage = "Only regular Safari tabs with a web address can move to another profile."
+            return
+        }
+        pendingProfileMovePlan = { [weak self] in
+            guard let self, moves.allSatisfy({ self.profileMoveIsCurrent($0) }),
+                  moves.allSatisfy({ move in !self.profileMoves.values.contains { $0.source == move.source } }) else {
+                self?.profileMoveMessage = "One or more tabs changed or are already moving. Try again when they are ready."
+                return
+            }
+            self.applyLocalSpaceMove(keys.subtracting(movingKeys), pins: pins.subtracting(crossingPins.keys), to: id)
+            for move in moves { self.startProfileMove(move) }
+        }
+        isConfirmingProfileMove = true
+    }
+
+    func confirmProfileMove() {
+        let plan = pendingProfileMovePlan
+        cancelProfileMove()
+        plan?()
+    }
+
+    func cancelProfileMove() {
+        pendingProfileMovePlan = nil
+        isConfirmingProfileMove = false
+    }
+
+    private func applyLocalSpaceMove(_ keys: Set<TabKey>, pins: Set<UUID>, to id: UUID) {
+        guard !keys.isEmpty || !pins.isEmpty else { return }
+        let movedActiveTab = keys.contains { tab(for: $0)?.active == true }
+        for key in keys { spaceState.assign(key, to: id) }
+        movePins(pins, to: id)
+        if movedActiveTab, let currentWindow { activateSelectedSpace(in: currentWindow) }
+        scheduleSave()
+    }
+
+    private func startProfileMove(_ move: ProfileMove) {
+        let token = UUID().uuidString
+        profileMoves[token] = move
+        send(["action": "profileMoveCreate", "requestId": token, "windowId": move.destination.window.id, "url": move.url],
+             to: move.destination.instance)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18) { [weak self] in
+            guard let self, self.profileMoves.removeValue(forKey: token) != nil else { return }
+            self.profileMoveMessage = "Safari couldn’t confirm the move. Check both profiles before retrying."
+        }
+    }
+
+    private func profileMoveIsCurrent(_ move: ProfileMove) -> Bool {
+        guard let source = tab(for: move.source), source.windowId == move.sourceWindowID, source.url == move.url,
+              window(instance: move.source.instance, id: move.sourceWindowID)?.incognito == false,
+              spaceState.spaceID(for: move.source) == move.sourceSpaceID,
+              move.bookmarkIDs.allSatisfy({ isMovePinCurrent($0, move: move) }),
+              let destination = spaces.first(where: { $0.id == move.destinationSpaceID }),
+              destination.safariProfile?.id == move.profileID,
+              snapshots[move.destination.instance]?.profile == move.profileID,
+              window(instance: move.destination.instance, id: move.destination.window.id)?.incognito == false else { return false }
+        return true
+    }
+
+    private func isMovePinCurrent(_ id: UUID, move: ProfileMove) -> Bool {
+        guard let pin = bookmark(id) else { return false }
+        return pin.spaceID == nil || pin.spaceID == move.sourceSpaceID
+    }
+
+    private func authorizeProfileMove(_ object: [String: Any]) -> Bool {
+        guard let token = object["requestId"] as? String, let move = profileMoves[token],
+              object["instance"] as? String == move.source.instance, let replacement = move.replacement,
+              move.closeRequested, tab(for: replacement)?.windowId == move.destination.window.id,
+              spaceState.spaceID(for: replacement) == move.destinationSpaceID,
+              profileMoveIsCurrent(move) else { return false }
+        return true
+    }
+
+    private func handleProfileMoveReply(type: String, object: [String: Any]) {
+        guard let token = object["requestId"] as? String, var move = profileMoves[token],
+              let instance = object["instance"] as? String else { return }
+        if type == "profileTabCreated" {
+            guard instance == move.destination.instance, move.replacement == nil else { return }
+            guard object["profile"] as? String == move.profileID,
+                  let tabID = object["tabId"] as? Int, object["windowId"] as? Int == move.destination.window.id,
+                  profileMoveIsCurrent(move) else {
+                profileMoves[token] = nil
+                profileMoveMessage = "The move couldn’t be confirmed. The original tab was kept."
+                return
+            }
+            let key = TabKey(instance: instance, tabId: tabID)
+            move.replacement = key
+            profileMoves[token] = move
+            prepareProfileMoveClose(token, move: move)
+        } else {
+            guard instance == move.source.instance, let replacement = move.replacement else { return }
+            profileMoves[token] = nil
+            guard object["closed"] as? Bool == true else {
+                profileMoveMessage = "The page opened in the destination profile. The original tab was kept."
+                return
+            }
+            let pins = Set(move.bookmarkIDs.filter { isMovePinCurrent($0, move: move) })
+            if spaceState.spaceID(for: replacement) == move.destinationSpaceID {
+                movePins(pins, to: move.destinationSpaceID)
+                for pin in pins { bookmarkLinks[pin] = replacement }
+            }
+            customNames[move.source] = nil
+            scheduleSave()
+        }
+    }
+
+    private func prepareProfileMoveClose(_ token: String, move: ProfileMove) {
+        guard let key = move.replacement, let replacement = tab(for: key) else { return }
+        guard replacement.windowId == move.destination.window.id, profileMoveIsCurrent(move) else {
+            profileMoves[token] = nil
+            profileMoveMessage = "The move couldn’t be confirmed. The original tab was kept."
+            return
+        }
+        do {
+            try stateTransaction {
+                let windowIndex = snapshots[key.instance]?.windows.firstIndex { $0.id == replacement.windowId } ?? 0
+                spaceState.place(.init(key: key, spaceID: move.destinationSpaceID, url: replacement.url ?? move.url,
+                                       windowIndex: windowIndex, privateWindow: false, profile: move.profileID))
+                customNames[key] = customNames[move.source]
+            }
+        } catch {
+            profileMoves[token] = nil
+            profileMoveMessage = "Side Tabs couldn’t save the move. The original tab was kept."
+            return
+        }
+        profileMoves[token]?.closeRequested = true
+        send(["action": "profileMoveClose", "requestId": token, "tabId": move.source.tabId,
+              "windowId": move.sourceWindowID, "url": move.url], to: move.source.instance)
     }
 }
 
@@ -1464,7 +1825,10 @@ extension TabStore {
     private func arcTargetSignature(_ record: ArcImportRecord) -> String? {
         switch record.kind {
         case .space:
-            return spaces.first(where: { $0.id == record.targetID }).map { ArcImportReader.signature($0) }
+            return spaces.first(where: { $0.id == record.targetID }).map { space in
+                let signature = ArcImportReader.signature(space)
+                return space.safariProfile.map { signature + ":" + $0.id } ?? signature
+            }
         case .folder:
             return folder(record.targetID).map { value in
                 ArcImportReader.signature(value) + ":" + String(pinnedChildren(of: value.parentID, spaceID: value.spaceID).firstIndex(of: .folder(value.id)) ?? -1)
@@ -1496,7 +1860,7 @@ extension TabStore {
 
     /// State and the import ledger commit in the same atomic file. Never overwrite a live
     /// state file from an external script. Failed writes restore the in-memory transaction.
-    private func arcTransaction(_ change: () throws -> Void) throws {
+    private func stateTransaction(_ change: () throws -> Void) throws {
         let oldBookmarks = bookmarks, oldSpaces = spaceState, oldFolders = folderState, oldMigration = arcMigration
         let oldNames = customNames, oldLinks = bookmarkLinks
         do {
@@ -1531,7 +1895,7 @@ extension TabStore {
         for name in ["before.json", "Arc-sidebar.json"] { try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.appendingPathComponent(name).path) }
         var receipt = ArcImportReceipt(id: batch, snapshotHash: snapshot.hash, added: 0, retained: 0,
                                        conflicts: [], attention: [], backupPath: backup.path)
-        try arcTransaction {
+        try stateTransaction {
             var newKeys: [String] = []
             for source in selected {
                 switch spaceDispositions[source.id]! {
@@ -1612,7 +1976,7 @@ extension TabStore {
     func markArcTabHandled(_ id: String) throws {
         guard !arcRestoreRunning, let index = arcMigration.tabs.firstIndex(where: { $0.id == id }),
               arcMigration.tabs[index].status != .restored else { return }
-        try arcTransaction {
+        try stateTransaction {
             arcMigration.tabs[index].status = .cancelled
             arcMigration.tabs[index].message = "Handled manually. This source item will not be reopened by repeat imports."
         }
@@ -1626,26 +1990,27 @@ extension TabStore {
     private func sendNextArcTab() {
         guard arcRestoreRunning else { return }
         guard let index = arcMigration.tabs.firstIndex(where: { $0.status == .sending })
-                ?? arcMigration.tabs.firstIndex(where: { $0.status == .pending && arcRestoreDestinations[$0.profileID] != nil }) else {
+                ?? arcMigration.tabs.firstIndex(where: { $0.status == .pending && arcDestination(for: $0) != nil }) else {
             arcRestoreRunning = false
             arcRestoreMessage = arcPendingTabs.isEmpty ? "Tab restoration finished." : "Remaining tabs are saved for later. Choose destination windows to restore them."
             return
         }
         let job = arcMigration.tabs[index]
-        guard spaces.contains(where: { $0.id == job.spaceID }) else {
+        guard let space = spaces.first(where: { $0.id == job.spaceID }) else {
             arcRestoreRunning = false; arcRestoreMessage = "A queued tab's space was removed. Review the import before continuing."
             return
         }
-        let destination = job.status == .sending ? job.destination : arcRestoreDestinations[job.profileID]
+        let destination = job.status == .sending ? job.destination : arcDestination(for: job)
         guard let destination, snapshots[destination.instance]?.capabilities?.contains("arcMigrationV1") == true,
               let window = snapshots[destination.instance]?.windows.first(where: { $0.id == destination.windowID }),
-              !window.incognito, sendCommand != nil else {
+              !window.incognito, allows(space, in: WindowSelection(instance: destination.instance, window: window)),
+              sendCommand != nil else {
             arcRestoreRunning = false
             arcRestoreMessage = job.status == .sending ? "The original Safari window is unavailable. This tab's result is uncertain; it will not be opened again automatically." : "Choose a regular Safari window for ‘\(job.profileID)’ and resume."
             return
         }
         do {
-            try arcTransaction {
+            try stateTransaction {
                 arcMigration.tabs[index].status = .sending
                 arcMigration.tabs[index].destination = destination
             }
@@ -1661,6 +2026,14 @@ extension TabStore {
         arcRestoreTimeout = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
+
+    private func arcDestination(for job: ArcTabRestore) -> ArcImportDestination? {
+        if let space = spaces.first(where: { $0.id == job.spaceID }), space.safariProfile != nil {
+            return profileWindow(for: space).map { ArcImportDestination(instance: $0.instance, windowID: $0.window.id) }
+        }
+        return arcRestoreDestinations[job.profileID]
+    }
+
     private func handleArcRestoreReply(type: String, object: [String: Any]) {
         if type == "migrationCreated", let request = object["requestId"] as? String,
            let instance = object["instance"] as? String, let tabID = object["tabId"] as? Int,
@@ -1676,16 +2049,14 @@ extension TabStore {
               let instance = object["instance"] as? String,
               arcMigration.tabs[index].destination?.instance == instance else { return }
         do {
-            try arcTransaction {
+            try stateTransaction {
                 if type == "migrationCreated", let id = object["tabId"] as? Int {
                     let key = TabKey(instance: instance, tabId: id), job = arcMigration.tabs[index]
                     let owner = spaces.contains(where: { $0.id == job.spaceID }) ? job.spaceID : selectedSpace.id
                     arcMigration.tabs[index].status = .restored; arcMigration.tabs[index].key = key
-                    if spaceState.spaceID(for: key) == nil {
-                        let windowIndex = snapshots[instance]?.windows.firstIndex(where: { $0.id == job.destination?.windowID }) ?? 0
-                        spaceState.memberships.append(.init(key: key, spaceID: owner, url: job.url, windowIndex: windowIndex,
-                            privateWindow: false, profile: snapshots[instance]?.profile))
-                    } else { spaceState.assign(key, to: owner) }
+                    let windowIndex = snapshots[instance]?.windows.firstIndex(where: { $0.id == job.destination?.windowID }) ?? 0
+                    spaceState.place(.init(key: key, spaceID: owner, url: job.url, windowIndex: windowIndex,
+                        privateWindow: false, profile: snapshots[instance]?.profile))
                     customNames[key] = CustomName(name: job.title, url: job.url)
                 } else {
                     arcMigration.tabs[index].status = .attention
@@ -1701,7 +2072,7 @@ extension TabStore {
     /// Edited folders/spaces and containers with later user content are never removed.
     func undoArcImport(_ batchID: UUID) throws {
         pauseArcRestore()
-        try arcTransaction {
+        try stateTransaction {
             let records = arcMigration.records.values.filter { $0.batchID == batchID }
             let unchanged = Set(records.filter { arcTargetSignature($0) == $0.targetSignature }.map(\.sourceID))
             for record in records where record.kind == .bookmark && unchanged.contains(record.sourceID) {

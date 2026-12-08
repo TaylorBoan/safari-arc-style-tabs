@@ -650,11 +650,127 @@ import Observation
         matching.safariDidTerminate()
         expect(matching.currentWindow == nil && pins.allSatisfy { matching.openTab(for: $0) == nil }, "termination clears cached window and pin matches")
     }
+    static func checkSafariProfiles(in dir: URL) throws {
+        let url = dir.appendingPathComponent("profiles.json")
+        let store = TabStore(stateURL: url)
+        var commands: [[String: Any]] = []
+        store.sendCommand = { commands.append($0) }
+        var sequence = 0
+        func profile(_ id: String, _ idWindow: Int, _ tabs: [BrowserTab], focused: Bool,
+                     privateWindow: Bool = false, instance: String? = nil) throws {
+            sequence += 1
+            var value = Snapshot(instance: instance ?? id, seq: sequence, focusedWindowId: focused ? idWindow : -1,
+                                 lastFocusedWindowId: idWindow, focusChangedAt: Double(sequence),
+                                 windows: [.init(id: idWindow, focused: focused, incognito: privateWindow, tabs: tabs)])
+            value.profile = id
+            value.capabilities = ["spaceProfilesV1"]
+            try apply(value, to: store)
+        }
+        func reply(_ type: String, _ fields: [String: Any]) -> [String: Any] {
+            store.handleMessage(type: type, payload: Data(), object: fields)
+        }
+        func command(_ action: String) -> [String: Any]? {
+            commands.last { $0["action"] as? String == action }
+        }
+        let homeTab = tab(1, active: true)
+        let source = tab(2)
+        let workTab = tab(1, active: true, windowID: 20)
+        let sourceKey = TabKey(instance: "home", tabId: 2)
+        try profile("home", 10, [homeTab, source], focused: true)
+        try profile("work", 20, [workTab], focused: false)
+        var home = store.selectedSpace
+        home.safariProfile = .init(id: "home", name: "Personal")
+        store.updateSpace(home)
+        let workKey = TabKey(instance: "work", tabId: 1)
+        expect(store.spaceState.spaceID(for: workKey) != home.id, "linking a Space rehomes incompatible existing tabs")
+        var work = store.createSpace()
+        store.selectSpace(home.id)
+        try profile("home", 10, [homeTab, source], focused: false)
+        try profile("work", 20, [workTab], focused: true)
+        expect(store.currentSafariProfileID == "work", "Safari focus identifies the linked profile")
+        work.safariProfile = .init(id: "work", name: "Work")
+        store.updateSpace(work)
+        store.moveTabToSpace(workTab, instance: "work", spaceID: work.id)
+        store.save()
+        expect(TabStore(stateURL: url).spaces.contains(work), "profile binding persists with the Space")
+
+        commands.removeAll()
+        store.selectSpace(home.id)
+        let switchCommand = command("profileWindow")!
+        let switchID = switchCommand["requestId"] as! String
+        expect(switchCommand["windowId"] as? Int == 10 && switchCommand["instance"] as? String == "home",
+               "switch targets the window in the bound browser instance")
+        let auth = ["requestId": switchID, "instance": "home", "profile": "home"]
+        expect(reply("profileWindowAuthorize", auth)["allow"] as? Bool == true, "current profile focus request is authorized")
+        store.newTab(url: "https://example.com/guard")
+        expect(command("create") == nil, "new tabs cannot open in another profile while switching")
+        try profile("work", 20, [workTab], focused: false)
+        try profile("home", 10, [homeTab, source], focused: true)
+        expect(!store.profileSwitchPending && store.selectedSpace.id == home.id, "verified profile window completes the switch")
+        expect(reply("profileWindowAuthorize", auth)["allow"] as? Bool == false, "queued work cannot refocus a completed switch")
+        store.newTab()
+        expect(command("create")?["instance"] as? String == "home" && command("create")?["regularOnly"] as? Bool == true,
+               "Space New Tab is routed to the linked regular profile")
+        store.addBookmark(url: URL(string: "https://example.org/pin")!)
+        store.open(store.pinnedBookmarks.first!)
+        expect(command("create")?["windowId"] as? Int == 10, "saved pin opens in its Space’s profile")
+
+        var same = store.createSpace()
+        same.safariProfile = home.safariProfile
+        store.updateSpace(same)
+        store.selectSpace(home.id)
+        commands.removeAll()
+        store.moveTabToSpace(source, instance: "home", spaceID: same.id)
+        expect(store.spaceState.spaceID(for: sourceKey) == same.id && command("profileMoveCreate") == nil,
+               "moving between Spaces with the same profile keeps the live Safari tab")
+        store.moveTabToSpace(source, instance: "home", spaceID: home.id)
+        store.moveTabToSpace(source, instance: "home", spaceID: work.id)
+        expect(store.isConfirmingProfileMove && command("profileMoveCreate") == nil, "cross-profile move waits for confirmation")
+        store.confirmProfileMove()
+        let creation = command("profileMoveCreate")!
+        let moveID = creation["requestId"] as! String
+        expect(creation["instance"] as? String == "work" && creation["windowId"] as? Int == 20,
+               "confirmed move targets only the destination profile")
+        let moveAuth = ["requestId": moveID, "instance": "home"]
+        let created: [String: Any] = ["requestId": moveID, "instance": "work", "profile": "work", "tabId": 42, "windowId": 20]
+        _ = reply("profileTabCreated", created)
+        expect(command("profileMoveClose") == nil && reply("profileMoveAuthorize", moveAuth)["allow"] as? Bool == false,
+               "a creation reply alone cannot close the original tab")
+        let replacement = tab(42, url: source.url, windowID: 20)
+        try profile("work", 20, [workTab, replacement], focused: false)
+        expect(command("profileMoveClose")?["instance"] as? String == "home", "source close is scoped to the original browser instance")
+        expect(store.spaceState.spaceID(for: .init(instance: "work", tabId: 42)) == work.id,
+               "new physical tab is assigned to the destination Space")
+        expect(reply("profileMoveAuthorize", moveAuth)["allow"] as? Bool == true, "confirmed destination allows source close")
+        try profile("work", 20, [workTab], focused: false)
+        expect(reply("profileMoveAuthorize", moveAuth)["allow"] as? Bool == false, "closing the replacement cancels the source close")
+        _ = reply("profileMoveFinished", ["requestId": moveID, "instance": "home", "closed": false])
+        expect(store.tab(for: sourceKey) != nil, "failed move leaves the original in Safari")
+        store.moveTabToSpace(source, instance: "home", spaceID: work.id)
+        store.confirmProfileMove()
+        let retryID = command("profileMoveCreate")?["requestId"] as! String
+        _ = reply("profileTabCreated", ["requestId": retryID, "instance": "work", "profile": "work", "tabId": 43, "windowId": 20])
+        try profile("work", 20, [workTab, tab(43, url: source.url, windowID: 20)], focused: false)
+        _ = reply("profileMoveFinished", ["requestId": retryID, "instance": "home", "closed": true])
+        try profile("home", 10, [homeTab], focused: true)
+        expect(store.tab(for: sourceKey) == nil && store.spaceState.spaceID(for: .init(instance: "work", tabId: 43)) == work.id,
+               "successful move keeps the replacement in the destination and removes the source after Safari reports closure")
+
+        try profile("work", 20, [tab(99, active: true, windowID: 20)], focused: false, privateWindow: true)
+        expect(store.spaceState.spaceID(for: .init(instance: "work", tabId: 99)) != work.id,
+               "private tabs never join a bound Space, even if the profile ID matches")
+        commands.removeAll()
+        store.selectSpace(work.id)
+        expect(command("profileWindow")?["instance"] as? String == "work" && command("profileWindow")?["windowId"] == nil,
+               "the extension can request a new regular window when only a private window is reported")
+    }
+
     static func main() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sidetabs-tests-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try checkTabCleanup(in: dir)
+        try checkSafariProfiles(in: dir)
         try checkSpaceIconReordering(in: dir)
         try checkRangeSelection(in: dir)
         try checkContextMenuSpaceMove(in: dir)
