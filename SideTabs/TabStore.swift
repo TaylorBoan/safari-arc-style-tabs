@@ -1990,7 +1990,7 @@ extension TabStore {
     private func sendNextArcTab() {
         guard arcRestoreRunning else { return }
         guard let index = arcMigration.tabs.firstIndex(where: { $0.status == .sending })
-                ?? arcMigration.tabs.firstIndex(where: { $0.status == .pending && arcDestination(for: $0) != nil }) else {
+                ?? arcMigration.tabs.firstIndex(where: { $0.status == .pending && arcRestoreDestinations[$0.profileID] != nil }) else {
             arcRestoreRunning = false
             arcRestoreMessage = arcPendingTabs.isEmpty ? "Tab restoration finished." : "Remaining tabs are saved for later. Choose destination windows to restore them."
             return
@@ -2000,13 +2000,19 @@ extension TabStore {
             arcRestoreRunning = false; arcRestoreMessage = "A queued tab's space was removed. Review the import before continuing."
             return
         }
-        let destination = job.status == .sending ? job.destination : arcDestination(for: job)
+        let destination = job.status == .sending ? job.destination : arcRestoreDestinations[job.profileID]
         guard let destination, snapshots[destination.instance]?.capabilities?.contains("arcMigrationV1") == true,
               let window = snapshots[destination.instance]?.windows.first(where: { $0.id == destination.windowID }),
-              !window.incognito, allows(space, in: WindowSelection(instance: destination.instance, window: window)),
-              sendCommand != nil else {
+              !window.incognito, sendCommand != nil else {
             arcRestoreRunning = false
             arcRestoreMessage = job.status == .sending ? "The original Safari window is unavailable. This tab's result is uncertain; it will not be opened again automatically." : "Choose a regular Safari window for ‘\(job.profileID)’ and resume."
+            return
+        }
+        guard allows(space, in: WindowSelection(instance: destination.instance, window: window)) else {
+            arcRestoreRunning = false
+            arcRestoreMessage = job.status == .sending
+                ? "This Space’s profile changed while Safari was restoring the tab. Review that tab before resuming."
+                : "Choose a Safari window for \(space.safariProfile?.name ?? space.name) to restore tabs into \(space.name)."
             return
         }
         do {
@@ -2025,13 +2031,6 @@ extension TabStore {
         }
         arcRestoreTimeout = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
-    }
-
-    private func arcDestination(for job: ArcTabRestore) -> ArcImportDestination? {
-        if let space = spaces.first(where: { $0.id == job.spaceID }), space.safariProfile != nil {
-            return profileWindow(for: space).map { ArcImportDestination(instance: $0.instance, windowID: $0.window.id) }
-        }
-        return arcRestoreDestinations[job.profileID]
     }
 
     private func handleArcRestoreReply(type: String, object: [String: Any]) {

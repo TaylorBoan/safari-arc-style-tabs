@@ -149,6 +149,24 @@ import Foundation
         privateStore.restoreArcTabs(destinations: ["Default": .init(instance: "safari", windowID: 10)])
         expect(privateCommands.isEmpty && !privateStore.arcRestoreRunning, "private destination rejected")
 
+        var workSnapshot = snapshot()
+        workSnapshot.profile = "work"
+        try apply(workSnapshot, privateStore)
+        var linkedSpace = privateStore.spaces.first { $0.id == privateStore.arcPendingTabs.first?.spaceID }!
+        linkedSpace.safariProfile = .init(id: "work", name: "Work")
+        privateStore.updateSpace(linkedSpace)
+        let otherSnapshot = Snapshot(instance: "other", seq: 1, focusedWindowId: nil, lastFocusedWindowId: 10,
+                                     focusChangedAt: 0, windows: workSnapshot.windows, capabilities: ["arcMigrationV1"])
+        try apply(otherSnapshot, privateStore)
+        privateStore.restoreArcTabs(destinations: [:])
+        expect(privateCommands.isEmpty, "binding a Space preserves the Save tabs for later choice")
+        privateStore.restoreArcTabs(destinations: ["Default": .init(instance: "other", windowID: 10)])
+        expect(privateCommands.isEmpty && privateStore.arcRestoreMessage?.contains("Work") == true,
+               "an explicit restoration destination must match the linked Safari profile")
+        privateStore.restoreArcTabs(destinations: ["Default": .init(instance: "safari", windowID: 10)])
+        expect(privateCommands.first?["action"] as? String == "migrationCreate", "restoration can open tabs in the linked profile")
+        privateStore.pauseArcRestore()
+
         // Invalid files fail closed; unknown content stays accounted for and visible.
         var invalid = fixture()
         func modifyItems(_ object: inout [String: Any], _ change: (inout [Any]) -> Void) {
